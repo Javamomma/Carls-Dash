@@ -2,7 +2,9 @@
 
 A one-thumb browser dungeon-runner in the Dungeon Crawler Carl universe: five themed floors,
 door choices, loot boxes, bosses, and Donut riding along. It ships as one offline HTML file
-(`index.html`, served by GitHub Pages from `main`). The save lives in `localStorage` under the
+(`index.html`, served by GitHub Pages from `main`). Beside it sit the install files
+(`manifest.webmanifest`, `sw.js`, `icons/`) that let a phone add the game to its home screen and
+play offline; the game never depends on them. The save lives in `localStorage` under the
 key `carlsDoorwayDash.v2`.
 
 Base branch: main
@@ -25,6 +27,9 @@ Base branch: main
 - Edit files in `src/`, then `npm run build`. Commit the rebuilt `index.html` together with the
   `src/` change. Never hand-edit `index.html`.
 - Play locally: `python3 -m http.server 8000`, then open http://localhost:8000.
+- Icons are drawn by `node scripts/icons.mjs`; rerun it after changing the art and commit the PNGs.
+- The playfield is `W` × 427 logical pixels. `W` is 240 on a 9:16 screen and grows on wider ones
+  (`View.fit`), so place things relative to `W`, never at a fixed x. Tests always run at 240.
 
 ## Verify
 Run this before you commit and make it pass:
@@ -56,6 +61,7 @@ players on fixed seeds; `--hotspots` shows where they get hurt) and put both tab
 ## Don't change
 - The save key `carlsDoorwayDash.v2` and its legacy `carlsDoorwayDash.v1` migration. Existing best
   scores must survive.
-- The single-file release: one self-contained `index.html`, nothing loaded from the network.
+- The single-file release: one self-contained `index.html`, nothing loaded from the network. The
+  install files only add to it; opening `index.html` on its own must still run the whole game.
 - `docs/superpowers/` (untracked, ignored locally).
 - Don't add npm packages without asking Arshia.

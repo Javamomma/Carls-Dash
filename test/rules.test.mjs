@@ -454,3 +454,99 @@ test('game text placed into innerHTML is escaped', () => {
   game.updateHud();
   assertEscaped('itemRack', 'HUD item icon');
 });
+
+// --- touch controls ----------------------------------------------------------
+const touch = (fire, type, x, y, id = 1) => fire(type === 'pointerdown' ? 'game' : 'window', type, { pointerId: id, clientX: x, clientY: y });
+
+test('a touch jumps on contact, without waiting for the finger to lift', () => {
+  const { game, fire } = loadGame({ seed: 3 });
+  touch(fire, 'pointerdown', 200, 300);
+  assert.equal(game.player.airborne, true);
+  assert.equal(game.player.jumps, 1);
+  touch(fire, 'pointerup', 200, 300);
+  assert.equal(game.player.jumps, 1, 'lifting the finger must not jump again');
+});
+
+test('a quick swipe down from the ground slides instead of hopping', () => {
+  const { game, fire } = loadGame({ seed: 3 });
+  touch(fire, 'pointerdown', 200, 300);
+  for (let i = 0; i < 3; i++) game.update(1 / 60);
+  touch(fire, 'pointermove', 202, 340);
+  assert.equal(game.player.airborne, false, 'the press\'s jump is taken back');
+  assert.ok(game.player.slideTime > 0, 'Carl is sliding');
+  assert.equal(game.diveActive, false, 'a ground swipe is not a dive-stomp');
+  assert.equal(game.roomStats.slides, 1);
+});
+
+test('a swipe down after hanging in the air is a dive', () => {
+  const { game, fire, clock } = loadGame({ seed: 3 });
+  touch(fire, 'pointerdown', 200, 300);
+  clock.advance(400);
+  for (let i = 0; i < 24; i++) game.update(1 / 60);
+  touch(fire, 'pointermove', 200, 345);
+  assert.equal(game.diveActive, true);
+});
+
+test('a swipe up dashes on the ground, and keeps the jump when the dash is recharging', () => {
+  const first = loadGame({ seed: 3 });
+  touch(first.fire, 'pointerdown', 200, 300);
+  touch(first.fire, 'pointermove', 200, 260);
+  assert.ok(first.game.player.dashTime > 0);
+  assert.equal(first.game.player.airborne, false);
+
+  const second = loadGame({ seed: 3 });
+  second.game.player.dashCooldown = 2;
+  touch(second.fire, 'pointerdown', 200, 300);
+  touch(second.fire, 'pointermove', 200, 260);
+  assert.equal(second.game.player.airborne, true, 'no dash available, so the jump stands');
+});
+
+test('a tap just before landing is remembered and jumps on touchdown', () => {
+  const { game, fire } = loadGame({ seed: 3 });
+  game.hazards = []; game.roomEvents = [];
+  const p = game.player;
+  p.jump(); p.jump();
+  let frames = 0;
+  do game.update(1 / 60); while ((p.vy <= 0 || p.y < 350 - p.h - 6) && frames++ < 200);
+  touch(fire, 'pointerdown', 200, 300);
+  assert.equal(p.jumps, 2, 'no jump is available in the air');
+  for (let i = 0; i < 6 && p.jumps !== 1; i++) game.update(1 / 60);
+  assert.equal(p.jumps, 1, 'the buffered tap fired on landing');
+  assert.ok(p.vy < 0);
+});
+
+test('holding the jump key does not burn the air jump', () => {
+  const { game, fire } = loadGame({ seed: 3 });
+  fire('window', 'keydown', { code: 'Space', key: ' ' });
+  fire('window', 'keydown', { code: 'Space', key: ' ', repeat: true });
+  assert.equal(game.player.jumps, 1);
+});
+
+test('the slide and dash buttons act on touch-down', () => {
+  const { game, fire } = loadGame({ seed: 3 });
+  fire('slideBtn', 'pointerdown', {});
+  assert.ok(game.player.slideTime > 0);
+  fire('dashBtn', 'pointerdown', {});
+  assert.ok(game.player.dashTime > 0);
+});
+
+test('the item rack is rebuilt only when the loadout changes, so taps on it land', () => {
+  const { game, elements, sandbox } = loadGame({ seed: 3 });
+  vm.runInContext('__game.inventory = [{ id: "medkit", ...ITEMS.medkit, charges: 2 }];', sandbox);
+  game.update(1 / 60);
+  const rack = elements.get('itemRack');
+  assert.match(rack.innerHTML, /data-item="0"/);
+  rack.innerHTML = 'UNTOUCHED';
+  for (let i = 0; i < 30; i++) game.update(1 / 60);
+  assert.equal(rack.innerHTML, 'UNTOUCHED');
+  game.useItem(0);
+  assert.match(rack.innerHTML, /×1/);
+});
+
+test('options are saved with the best score and survive a reload', () => {
+  const { game, localStorage } = loadGame({ seed: 3 });
+  game.toggleSetting('buttons');
+  const saved = JSON.parse(localStorage.getItem('carlsDoorwayDash.v2'));
+  assert.equal(saved.settings.buttons, false);
+  assert.equal(saved.settings.sound, true);
+});
