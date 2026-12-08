@@ -3,11 +3,91 @@
 const $ = id => document.getElementById(id);
 const canvas = $('game');
 const ctx = canvas.getContext('2d');
-ctx.imageSmoothingEnabled = false;
 
-const W = 240;
+// W grows on wide screens so the room fills them; H is the fixed height the rooms are authored for.
+let W = 240;
 const H = 427;
 const GROUND = 350;
+const BASE_W = 240;
+const MAX_W = 600;
+const MAX_VIEW_H = 580;
+
+// Fits the playfield to the screen: wide screens see more room ahead, tall ones get extra sky and
+// earth, and the canvas is drawn at the display's own resolution instead of being stretched.
+const View = {
+  scale: 1, top: 0, bottom: 0,
+  fit() {
+    const cssW = window.innerWidth, cssH = window.innerHeight;
+    if (!cssW || !cssH) return 0;
+    const aspect = cssW / cssH;
+    let width = BASE_W, height = H;
+    if (aspect >= BASE_W / H) width = Math.min(MAX_W, Math.round(H * aspect));
+    else height = Math.min(MAX_VIEW_H, Math.round(BASE_W / aspect));
+    // Letterbox only past the caps (very wide landscape or very tall portrait).
+    const fit = Math.min(cssW / width, cssH / height);
+    const boxW = Math.round(width * fit), boxH = Math.round(height * fit);
+    // Cap the backing store near 2.6 megapixels so big unfolded screens keep their frame rate.
+    const ratio = Math.min(window.devicePixelRatio || 1, 3, Math.sqrt(2.6e6 / (boxW * boxH)));
+    const cabinet = $('cabinet');
+    cabinet.style.width = `${boxW}px`;
+    cabinet.style.height = `${boxH}px`;
+    canvas.width = Math.max(1, Math.round(boxW * ratio));
+    canvas.height = Math.max(1, Math.round(boxH * ratio));
+    const change = Math.abs(width - W);
+    W = width;
+    this.scale = canvas.height / height;
+    const extra = height - H;
+    // Most spare height goes below the floor, where the thumb buttons sit.
+    this.top = Math.round(extra * .4);
+    this.bottom = extra - this.top;
+    return change;
+  },
+  // Carl stands a little further in on wide screens so he isn't glued to the edge.
+  playerX() { return Math.round(48 + (W - BASE_W) * .13); },
+};
+
+// Sprites are built from touching rectangles; snapping each edge to a device pixel keeps hairline
+// seams out of them at fractional scales.
+const rawFillRect = ctx.fillRect.bind(ctx);
+ctx.fillRect = (x, y, w, h) => {
+  const s = View.scale;
+  const x0 = Math.round(x * s), y0 = Math.round(y * s);
+  let x1 = Math.round((x + w) * s), y1 = Math.round((y + h) * s);
+  if (w > 0 && x1 === x0) x1 += 1;
+  if (h > 0 && y1 === y0) y1 += 1;
+  rawFillRect(x0 / s, y0 / s, (x1 - x0) / s, (y1 - y0) / s);
+};
+const snap = value => Math.round(value * View.scale) / View.scale;
+
+// Gradients fall back to their first colour where the canvas can't make one (the test page).
+function gradient(make, stops) {
+  const fill = make();
+  if (!fill || !fill.addColorStop) return stops[0][1];
+  for (const [at, color] of stops) fill.addColorStop(at, color);
+  return fill;
+}
+const vGradient = (y0, y1, stops) => gradient(() => ctx.createLinearGradient(0, y0, 0, y1), stops);
+const glow = (x, y, radius, color) => {
+  ctx.fillStyle = gradient(() => ctx.createRadialGradient(x, y, 0, x, y, radius), [[0, color], [1, 'rgba(0,0,0,0)']]);
+  rawFillRect(x - radius, y - radius, radius * 2, radius * 2);
+};
+function channels(hex) { return [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16)); }
+function mix(a, b, amount) {
+  const from = channels(a), to = channels(b);
+  return `rgb(${from.map((value, index) => Math.round(value + (to[index] - value) * amount)).join(',')})`;
+}
+function tint(hex, alpha) { return `rgba(${channels(hex).join(',')},${alpha})`; }
+function disc(x, y, radius) { ctx.beginPath(); ctx.arc(x, y, radius, 0, Math.PI * 2); ctx.fill(); }
+function shadow(x, y, w, lift = 0) {
+  const fade = Math.max(.25, 1 - lift / 90);
+  ctx.fillStyle = `rgba(0,0,0,${(.32 * fade).toFixed(3)})`;
+  ctx.beginPath(); ctx.ellipse(x + w / 2, GROUND + 2, w * .55 * fade + 2, 2.6, 0, 0, Math.PI * 2); ctx.fill();
+}
+function rounded(x, y, w, h, r) {
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(x, y, w, h, r); else ctx.rect(x, y, w, h);
+  ctx.fill();
+}
 const ROOMS_PER_FLOOR = 4;
 
 const RNG = {
@@ -48,6 +128,7 @@ const Save = {
     }
     this.data.discovered ||= {};
     this.data.scores ||= [];
+    this.data.settings = { sound: true, haptics: true, buttons: true, ...(this.data.settings || {}) };
   },
   put() {
     try { localStorage.setItem(this.key, JSON.stringify(this.data)); } catch (_) { /* private mode */ }
@@ -270,7 +351,7 @@ const Audio = {
     if (this.context.state === 'suspended') this.context.resume();
   },
   tone(frequency, duration = .07, type = 'square', volume = .035, delay = 0) {
-    if (this.muted || !this.context) return;
+    if (this.muted || !Save.data.settings.sound || !this.context) return;
     const oscillator = this.context.createOscillator();
     const gain = this.context.createGain();
     oscillator.type = type;
@@ -291,6 +372,12 @@ const Audio = {
   box() { [330, 440, 660].forEach((f, i) => this.tone(f, .16, 'triangle', .04, i * .09)); },
 };
 
+// Short vibration pulses give a touch screen the click a button would.
+function buzz(pattern) {
+  if (!Save.data.settings.haptics) return;
+  try { globalThis.navigator?.vibrate?.(pattern); } catch (_) { /* not supported */ }
+}
+
 function intersects(a, b) {
   return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
 }
@@ -302,7 +389,7 @@ function escapeHtml(value) {
 class Player {
   constructor(game) { this.game = game; this.reset(); }
   reset() {
-    this.x = 48;
+    this.x = View.playerX();
     this.y = GROUND - 30;
     this.w = 18;
     this.h = 30;
@@ -321,7 +408,10 @@ class Player {
     this.grindFeature = null;
     this.grindScored = false;
     this.vehicleTime = 0;
+    this.jumpBuffer = 0;
   }
+  // Returns 'plain' for an ordinary jump (the touch layer may take one back), 'launch' off a vine or
+  // rail, and false when Carl has no jump left.
   jump() {
     if (this.swingFeature) {
       this.swingFeature = null;
@@ -331,7 +421,7 @@ class Player {
       this.jumps = 1;
       this.game.addViewers(90, 'VINE LAUNCH');
       Audio.jump();
-      return;
+      return 'launch';
     }
     if (this.grindFeature) {
       this.grindFeature = null;
@@ -341,7 +431,7 @@ class Player {
       this.jumps = 1;
       this.game.addViewers(65, 'RAIL POP');
       Audio.jump();
-      return;
+      return 'launch';
     }
     const maxJumps = 2 + this.bonusJumps;
     if (!this.airborne || this.jumps < maxJumps) {
@@ -351,7 +441,9 @@ class Player {
       this.jumps += 1;
       Audio.jump();
       this.game.particlesAt(this.x + 9, this.y + this.h, '#eed786', 5);
+      return 'plain';
     }
+    return false;
   }
   dive() {
     if (this.swingFeature || this.grindFeature) {
@@ -370,7 +462,7 @@ class Player {
     }
   }
   dash() {
-    if (this.dashCooldown > 0) return;
+    if (this.dashCooldown > 0) return false;
     this.swingFeature = null;
     this.grindFeature = null;
     this.grindScored = false;
@@ -380,9 +472,11 @@ class Player {
     this.game.addViewers(20, 'DASH');
     this.game.particlesAt(this.x, this.y + 18, '#83d9ed', 9);
     Audio.tone(390, .1, 'sawtooth', .04);
+    return true;
   }
   update(dt) {
     this.runFrame += dt * 11;
+    this.jumpBuffer = Math.max(0, this.jumpBuffer - dt);
     this.invincible = Math.max(0, this.invincible - dt);
     this.dashTime = Math.max(0, this.dashTime - dt);
     this.dashCooldown = Math.max(0, this.dashCooldown - dt);
@@ -427,6 +521,9 @@ class Player {
         this.game.particlesAt(this.x + 9, GROUND, '#8d7654', hard ? 8 : 4);
         if (this.game.diveActive) this.game.groundSlam();
         this.game.diveActive = false;
+        if (hard) buzz(8);
+        // A tap that came a moment too early (no jumps left) still jumps on touchdown.
+        if (this.jumpBuffer > 0) { this.jumpBuffer = 0; this.jump(); }
       }
     }
   }
@@ -436,17 +533,24 @@ class Player {
   }
   draw() {
     const sliding = this.slideTime > 0;
+    // Free fall is drawn a part-step ahead, like the scrolling world, so jumps stay smooth at 120 Hz.
+    const free = this.airborne && !this.swingFeature && !this.grindFeature;
+    const y = snap(free ? Math.min(GROUND - this.h, this.y + this.vy * this.game.lead) : this.y);
+    const x = snap(this.x);
+    shadow(x, 0, this.w, GROUND - y - this.h);
     const flicker = this.invincible > 0 && Math.floor(this.invincible * 18) % 2;
     if (flicker) return;
     const speedTrail = this.dashTime > 0;
     if (speedTrail) {
+      ctx.fillStyle = 'rgba(131,217,237,.5)';
+      for (let i = 0; i < 4; i++) ctx.fillRect(x - 34 - i * 5, y + 5 + i * 6, 22 + i * 3, 1);
       ctx.globalAlpha = .22;
-      this.drawBody(this.x - 12, this.y, sliding);
+      this.drawBody(x - 12, y, sliding);
       ctx.globalAlpha = .45;
-      this.drawBody(this.x - 6, this.y, sliding);
+      this.drawBody(x - 6, y, sliding);
       ctx.globalAlpha = 1;
     }
-    this.drawBody(this.x, this.y, sliding);
+    this.drawBody(x, y, sliding);
   }
   drawBody(x, y, sliding) {
     if (this.vehicleTime > 0) {
@@ -508,6 +612,8 @@ const Game = {
   hp: 4,
   maxHp: 4,
   speed: 122,
+  scroll: 0,
+  lead: 0,
   scoreMultiplier: 1,
   hazards: [],
   features: [],
@@ -528,7 +634,7 @@ const Game = {
       : Math.floor(Math.random() * 0xffffffff);
     RNG.seed(this.seed);
     Object.assign(this, {
-      state: 'RUNNING', time: 0, floor: 1, roomsOnFloor: 0, roomsTotal: 0,
+      state: 'RUNNING', time: 0, scroll: 0, floor: 1, roomsOnFloor: 0, roomsTotal: 0,
       viewers: 0, displayViewers: 0, hp: 4, maxHp: 4, speed: 122,
       hazards: [], features: [], pickups: [], particles: [], inventory: [], boxes: [], pendingLoot: null,
       runAchievements: new Set(), achievementQueue: [], viewerMilestones: new Set(), classId: null,
@@ -538,7 +644,7 @@ const Game = {
       sponsorModifier: null, sponsorOfferedFloor: 0, challengesCompleted: 0,
       blueprintHistory: [],
       diveActive: false, daily, shake: 0, flash: 0, currentRoute: ROUTES[0], afterSafe: 'door',
-      achievementShowing: false,
+      achievementShowing: false, rackShown: null,
     });
     $('achievement').classList.remove('on');
     this.player = new Player(this);
@@ -564,7 +670,7 @@ const Game = {
     this.hazards = [];
     this.features = [];
     this.pickups = [];
-    this.player.x = 48;
+    this.player.x = View.playerX();
     this.player.bonusJumps = 0;
     this.player.swingFeature = null;
     this.player.grindFeature = null;
@@ -623,6 +729,8 @@ const Game = {
     const routeThreat = this.currentRoute?.threat || 1;
     const sponsorThreat = this.sponsorModifier?.threat || 1;
     this.worldSpeed = floorSpeed * routeThreat * sponsorThreat * slow;
+    // Summed per step, so a change of speed never makes the scenery jump.
+    this.scroll += this.worldSpeed * dt;
 
     if (this.state === 'BOSS') this.updateBoss(dt);
     else this.updateRoom(dt);
@@ -826,6 +934,7 @@ const Game = {
     this.addViewers(reward, label);
     this.particlesAt(hazard.x + hazard.w / 2, hazard.y, '#9be56d', 12);
     Audio.stomp();
+    buzz(14);
     this.unlockAchievement('firstMob');
     if (this.combo >= 5) this.unlockAchievement('comboFive');
   },
@@ -1205,9 +1314,10 @@ const Game = {
       } else if (boss.mode === 'telegraph' && boss.modeTimer <= 0) {
         boss.mode = 'ram'; boss.modeTimer = 1.15; boss.x = W - 51;
       } else if (boss.mode === 'ram') {
-        boss.x -= 185 * dt;
-        if (boss.x <= 39 || boss.modeTimer <= 0) {
-          boss.x = 42; boss.mode = 'stunned'; boss.vulnerable = 1.75;
+        // The ram covers the arena in the same time on any screen width.
+        boss.x -= 185 * (W - 90) / (BASE_W - 90) * dt;
+        if (boss.x <= this.player.x - 9 || boss.modeTimer <= 0) {
+          boss.x = this.player.x - 6; boss.mode = 'stunned'; boss.vulnerable = 1.75;
           this.shake = .8; this.say('SYSTEM', 'ENGINE STALLED · STOMP NOW!');
         }
       } else if (boss.mode === 'stunned' && boss.vulnerable <= 0) {
@@ -1241,7 +1351,7 @@ const Game = {
       }
     }
     if (boss.kind !== 0) {
-      const targetX = boss.kind === 4 && boss.vulnerable > 0 ? 60 : W - 51;
+      const targetX = boss.kind === 4 && boss.vulnerable > 0 ? this.player.x + 12 : W - 51;
       boss.x += (targetX - boss.x) * dt * 4;
     }
     if (boss.hitCooldown <= 0 && intersects(this.player.box(), boss)) {
@@ -1440,6 +1550,7 @@ const Game = {
     this.flash = .2;
     this.particlesAt(this.player.x + 8, this.player.y + 14, '#ff5a59', 18);
     Audio.hurt();
+    buzz([30, 40, 70]);
     this.say('ANNOUNCER', `Impact registered: ${reason}. Medical has used a disappointed emoji.`);
     if (this.hp <= 0) this.gameOver();
   },
@@ -1501,6 +1612,7 @@ const Game = {
     $('achievementReward').textContent = `${achievement.detail} · ${achievement.tier.toUpperCase()} BOX`;
     $('achievement').classList.add('on');
     Audio.achievement();
+    buzz([12, 40, 12]);
     window.setTimeout(() => {
       $('achievement').classList.remove('on');
       window.setTimeout(() => this.showNextAchievement(), 220);
@@ -1612,61 +1724,90 @@ const Game = {
 
   updateHud() {
     if (!this.player) return;
+    // Writing only what changed keeps the HUD from re-laying-out sixty times a second.
+    const put = (id, text) => { const element = $(id); if (element.textContent !== text) element.textContent = text; };
     const floor = this.floorData();
-    $('floorHud').textContent = `F${this.floor} · ${floor.name}`;
-    $('hearts').textContent = '♥'.repeat(Math.max(0, this.hp)) + '♡'.repeat(Math.max(0, this.maxHp - this.hp));
+    put('floorHud', `F${this.floor} · ${floor.name}`);
+    put('hearts', '♥'.repeat(Math.max(0, this.hp)) + '♡'.repeat(Math.max(0, this.maxHp - this.hp)));
     this.displayViewers += (this.viewers - this.displayViewers) * .18;
-    $('viewers').textContent = Math.floor(this.displayViewers).toLocaleString();
-    $('boxCount').textContent = `□ ${this.boxes.length}`;
+    put('viewers', Math.floor(this.displayViewers).toLocaleString());
+    put('boxCount', `□ ${this.boxes.length}`);
     let currentTierIndex = 0;
     VIEWER_TIERS.forEach((tier, index) => { if (this.viewers >= tier.at) currentTierIndex = index; });
     const currentTier = VIEWER_TIERS[currentTierIndex];
     const nextTier = VIEWER_TIERS[currentTierIndex + 1];
-    $('viewerTier').textContent = currentTier.name;
+    put('viewerTier', currentTier.name);
     if (nextTier) {
       const progress = (this.viewers - currentTier.at) / (nextTier.at - currentTier.at) * 100;
-      $('milestone').style.setProperty('--viewer-progress', `${Math.max(0, Math.min(100, progress))}%`);
-      $('viewerNext').textContent = `${Math.max(0, Math.ceil(nextTier.at - this.viewers)).toLocaleString()} TO ${nextTier.name}`;
+      $('milestone').style.setProperty('--viewer-progress', `${Math.max(0, Math.min(100, progress)).toFixed(1)}%`);
+      put('viewerNext', `${Math.max(0, Math.ceil(nextTier.at - this.viewers)).toLocaleString()} TO ${nextTier.name}`);
     } else {
       $('milestone').style.setProperty('--viewer-progress', '100%');
-      $('viewerNext').textContent = 'MAXIMUM INFAMY';
+      put('viewerNext', 'MAXIMUM INFAMY');
     }
     const challengePanel = $('challengeStatus');
     if (this.state === 'BOSS' && this.boss) {
       challengePanel.classList.toggle?.('done', this.boss.defeated);
-      $('challengeLabel').textContent = 'BOSS OBJECTIVE';
-      $('challengeText').textContent = `${this.bossInstruction} · HP ${Math.max(0, this.boss.hp)}/${this.boss.maxHp}`;
+      put('challengeLabel', 'BOSS OBJECTIVE');
+      put('challengeText', `${this.bossInstruction} · HP ${Math.max(0, this.boss.hp)}/${this.boss.maxHp}`);
     } else if (this.challenge) {
       challengePanel.classList.toggle?.('done', this.challenge.complete);
-      $('challengeLabel').textContent = this.challenge.complete ? 'OBJECTIVE COMPLETE' : 'ROOM OBJECTIVE';
-      $('challengeText').textContent = `${this.challenge.label} · ${this.challenge.progress}/${this.challenge.target}`;
+      put('challengeLabel', this.challenge.complete ? 'OBJECTIVE COMPLETE' : 'ROOM OBJECTIVE');
+      put('challengeText', `${this.challenge.label} · ${this.challenge.progress}/${this.challenge.target}`);
     }
     if (this.sponsorModifier) {
       $('sponsorStatus').classList.remove('hidden');
-      $('sponsorStatus').textContent = `CONTRACT · ${this.sponsorModifier.label} · ${this.sponsorModifier.roomsLeft} ROOM${this.sponsorModifier.roomsLeft === 1 ? '' : 'S'}`;
+      put('sponsorStatus', `CONTRACT · ${this.sponsorModifier.label} · ${this.sponsorModifier.roomsLeft} ROOM${this.sponsorModifier.roomsLeft === 1 ? '' : 'S'}`);
     } else $('sponsorStatus').classList.add('hidden');
-    $('donutMode').textContent = this.donutMode;
-    $('donutBtn').style.setProperty('--cooldown', `${100 * (1 - Math.min(1, this.donutCooldown / 9))}%`);
-    $('donutBtn').disabled = this.donutCooldown > 0;
-    $('itemRack').innerHTML = this.inventory.map((item, index) => `
+    put('donutMode', this.donutMode);
+    $('donutBtn').style.setProperty('--cooldown', `${Math.round(100 * (1 - Math.min(1, this.donutCooldown / 9)))}%`);
+    $('donutBtn').classList.toggle('cooling', this.donutCooldown > 0);
+    $('dashBtn').style.setProperty('--cooldown', `${Math.round(100 * (1 - Math.min(1, this.player.dashCooldown / 3.2)))}%`);
+    $('dashBtn').classList.toggle('cooling', this.player.dashCooldown > 0);
+    // Rebuilding the rack every tick swallowed taps, so it is redrawn only when the loadout changes.
+    const rack = this.inventory.map(item => `${item.id}:${item.charges}`).join('|');
+    if (rack !== this.rackShown) {
+      this.rackShown = rack;
+      $('itemRack').innerHTML = this.inventory.map((item, index) => `
       <button class="item-button" data-item="${index}" aria-label="Use ${escapeHtml(item.name)}">
         <b>${escapeHtml(item.icon)}</b><span>${escapeHtml(item.name.split(' ')[0])} ×${item.charges}</span>
       </button>`).join('');
-    document.querySelectorAll('[data-item]').forEach(button => {
-      button.onclick = event => { event.stopPropagation(); this.useItem(Number(button.dataset.item)); };
-    });
+    }
+  },
+
+  applySettings() {
+    const settings = Save.data.settings;
+    for (const [id, key, label] of [['setSound', 'sound', 'SOUND'], ['setHaptics', 'haptics', 'VIBRATION'], ['setButtons', 'buttons', 'SLIDE + DASH BUTTONS']]) {
+      $(id).textContent = `${label} · ${settings[key] ? 'ON' : 'OFF'}`;
+      $(id).classList.toggle('off', !settings[key]);
+    }
+    $('cabinet').classList.toggle('no-pad', !settings.buttons);
+  },
+
+  toggleSetting(key) {
+    Save.data.settings[key] = !Save.data.settings[key];
+    Save.put();
+    this.applySettings();
+    if (key === 'haptics') buzz(20);
+    if (key === 'sound') { Audio.init(); Audio.coin(); }
   },
 
   draw() {
     const floor = this.floorData();
+    const s = View.scale;
+    ctx.setTransform(s, 0, 0, s, 0, 0);
     const shakeX = this.shake > 0 ? (Math.random() - .5) * this.shake * 7 : 0;
     const shakeY = this.shake > 0 ? (Math.random() - .5) * this.shake * 5 : 0;
     ctx.save();
-    ctx.translate(Math.round(shakeX), Math.round(shakeY));
+    ctx.translate(snap(shakeX), snap(View.top + shakeY));
     this.drawBackground(floor);
+    // Updates tick at 60 Hz; drawing the world a part-step ahead keeps scrolling smooth at 120 Hz.
+    ctx.save();
+    ctx.translate(snap(-(this.worldSpeed || 0) * this.lead), 0);
     for (const feature of this.features) this.drawFeature(feature);
     for (const pickup of this.pickups) this.drawPickup(pickup);
     for (const hazard of this.hazards) this.drawHazard(hazard);
+    ctx.restore();
     if (this.state === 'BOSS' && this.boss) this.drawBoss(this.boss, floor);
     if (this.player && this.state !== 'TITLE') this.player.draw();
     this.drawParticles();
@@ -1674,61 +1815,114 @@ const Game = {
       ctx.fillStyle = '#b6e36a'; ctx.fillRect(this.player.x - 4, GROUND - 3, 31, 3);
     }
     if (this.trapArmed) {
-      ctx.strokeStyle = '#d8d0b4'; ctx.strokeRect(this.player.x + 29, GROUND - 8, 16, 7);
+      ctx.strokeStyle = '#d8d0b4'; ctx.lineWidth = 1; ctx.strokeRect(this.player.x + 29, GROUND - 8, 16, 7);
     }
     if (this.floorData().name === 'BLACKOUT BURROWS' && this.scoutTime <= 0 && this.state !== 'TITLE') this.drawDarkness();
+    ctx.restore();
+    ctx.save();
+    ctx.translate(0, View.top);
+    const top = -View.top, tall = H + View.top + View.bottom;
+    ctx.fillStyle = gradient(() => ctx.createRadialGradient(W / 2, top + tall * .46, tall * .3, W / 2, top + tall * .46, Math.hypot(W, tall) * .56),
+      [[0, 'rgba(0,0,0,0)'], [1, 'rgba(0,0,0,.5)']]);
+    rawFillRect(0, top, W, tall);
     if (this.flash > 0) {
       ctx.globalAlpha = Math.min(.55, this.flash * 3);
-      ctx.fillStyle = '#fff3cb'; ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = '#fff3cb'; rawFillRect(0, top, W, tall);
       ctx.globalAlpha = 1;
     }
     ctx.restore();
   },
 
   drawBackground(floor) {
-    ctx.fillStyle = floor.sky; ctx.fillRect(0, 0, W, H);
-    const scroll = this.time * (this.worldSpeed || 80);
-    for (let i = 0; i < 7; i++) {
-      const x = ((i * 47 - scroll * .08) % 330 + 330) % 330 - 45;
-      ctx.fillStyle = floor.far; ctx.fillRect(x, 58, 25, GROUND - 58);
-      ctx.fillRect(x - 8, 65, 42, 8);
-      ctx.fillStyle = floor.near; ctx.fillRect(x + 5, 70, 4, GROUND - 78);
-    }
-    for (let x = -20; x < W + 30; x += 26) {
-      const sx = ((x - scroll * .16) % (W + 52) + (W + 52)) % (W + 52) - 26;
-      ctx.fillStyle = floor.near; ctx.fillRect(sx, 317, 5, 34);
-      ctx.fillRect(sx - 5, 322, 15, 5);
-    }
-    ctx.fillStyle = floor.earth; ctx.fillRect(0, GROUND, W, H - GROUND);
-    ctx.fillStyle = floor.trim; ctx.fillRect(0, GROUND, W, 4);
-    ctx.fillStyle = '#08090d';
-    for (let x = 0; x < W; x += 16) ctx.fillRect(x + ((scroll * .3) % 16), GROUND + 13 + (x % 3) * 8, 8, 3);
-    ctx.globalAlpha = .18;
-    ctx.fillStyle = '#fff';
-    for (let y = 82; y < 305; y += 22) for (let x = (y % 44); x < W; x += 46) ctx.fillRect(x, y, 2, 2);
-    ctx.globalAlpha = 1;
+    const top = -View.top - 8, bottom = H + View.bottom + 8;
+    const scroll = this.scroll + (this.worldSpeed || 0) * this.lead;
+    const wrap = (value, period) => (value % period + period) % period;
     const biome = (this.floor - 1) % FLOORS.length;
+    ctx.fillStyle = vGradient(top, GROUND, [[0, mix(floor.sky, '#000000', .45)], [.55, floor.sky], [1, mix(floor.sky, floor.near, .55)]]);
+    rawFillRect(-8, top, W + 16, GROUND - top);
+    glow(W * .72, 128, 170, tint(floor.trim, .2));
+
+    const farCount = Math.ceil((W + 90) / 47), farSpan = farCount * 47;
+    for (let i = 0; i < farCount; i++) {
+      const x = wrap(i * 47 - scroll * .08, farSpan) - 45;
+      ctx.fillStyle = vGradient(58, GROUND, [[0, floor.far], [1, mix(floor.far, floor.sky, .5)]]);
+      ctx.fillRect(x, 58, 25, GROUND - 58);
+      ctx.fillRect(x - 8, 65, 42, 8);
+      ctx.fillStyle = tint(floor.near, .7); ctx.fillRect(x + 5, 70, 4, GROUND - 78);
+    }
+    ctx.fillStyle = '#fff';
+    for (let y = 82; y < 305; y += 31) {
+      for (let x = (y * 37) % 71; x < W; x += 71) {
+        ctx.globalAlpha = .05 + .16 * (1 + Math.sin(this.time * 1.7 + x * .3 + y)) / 2;
+        disc(x + 1, y + (x * 13) % 17, .9);
+      }
+    }
+    ctx.globalAlpha = 1;
+
     if (biome === 0) {
-      ctx.fillStyle = '#315b35';
-      for (let i = 0; i < 4; i++) { const x = ((i * 73 - scroll * .22) % 330 + 330) % 330 - 30; ctx.fillRect(x, 0, 3, 92 + i * 17); ctx.fillRect(x - 5, 88 + i * 17, 13, 5); }
-      ctx.fillStyle = '#806b45'; ctx.fillRect(((170 - scroll * .18) % 320 + 320) % 320 - 30, 280, 42, 70);
+      const span = Math.ceil((W + 90) / 73) * 73;
+      for (let i = 0; i * 73 < span; i++) {
+        const x = wrap(i * 73 - scroll * .22, span) - 30, length = 92 + (i % 4) * 17;
+        ctx.fillStyle = '#315b35'; ctx.fillRect(x, top, 3, length - top); ctx.fillRect(x - 5, length - 4, 13, 5);
+        ctx.fillStyle = '#4c8a48'; ctx.fillRect(x, top, 1, length - top);
+      }
+      const ruin = wrap(170 - scroll * .18, W + 80) - 30;
+      ctx.fillStyle = vGradient(280, GROUND, [[0, '#806b45'], [1, '#4d4230']]); ctx.fillRect(ruin, 280, 42, 70);
+      ctx.fillStyle = '#9a8558'; ctx.fillRect(ruin - 3, 280, 48, 5);
     } else if (biome === 1) {
-      ctx.fillStyle = '#8e4531'; ctx.fillRect(0, 120, W, 5); ctx.fillRect(28, 90, 8, 230); ctx.fillRect(170, 60, 10, 260);
-      ctx.fillStyle = '#f59b4b';
-      for (let i = 0; i < 9; i++) { const x = (i * 31 + Math.floor(this.time * 17)) % W; const y = 290 - (i * 37 + Math.floor(this.time * 23)) % 180; ctx.fillRect(x, y, 2, 3); }
+      ctx.fillStyle = '#8e4531'; ctx.fillRect(-8, 120, W + 16, 5); ctx.fillRect(W * .12, 90, 8, 230); ctx.fillRect(W * .71, 60, 10, 260);
+      ctx.fillStyle = '#b55a3c'; ctx.fillRect(-8, 120, W + 16, 1);
+      for (let i = 0; i < Math.ceil(W / 26); i++) {
+        const x = (i * 31 + this.time * 17) % W, y = 290 - (i * 37 + this.time * 23) % 180;
+        glow(x, y, 7, 'rgba(245,155,75,.35)');
+        ctx.fillStyle = '#ffc56b'; disc(x, y, 1.2);
+      }
     } else if (biome === 2) {
+      const span = Math.ceil((W + 40) / 37) * 37;
       ctx.fillStyle = '#080b14';
-      for (let i = 0; i < 8; i++) { const x = ((i * 37 - scroll * .1) % 280 + 280) % 280; ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x + 11, 48 + (i % 3) * 21); ctx.lineTo(x + 20, 0); ctx.fill(); }
-      ctx.fillStyle = '#819af0';
-      for (let i = 0; i < 7; i++) { const x = (i * 43 + Math.floor(this.time * 9)) % W; const y = 105 + (i * 47) % 180; ctx.fillRect(x, y, 2, 2); }
+      for (let i = 0; i * 37 < span; i++) {
+        const x = wrap(i * 37 - scroll * .1, span) - 20;
+        ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, 0); ctx.lineTo(x + 11, 48 + (i % 3) * 21); ctx.lineTo(x + 20, 0); ctx.lineTo(x + 20, top); ctx.fill();
+      }
+      for (let i = 0; i < Math.ceil(W / 34); i++) {
+        const x = (i * 43 + this.time * 9) % W, y = 105 + (i * 47) % 180;
+        glow(x, y, 8, 'rgba(129,154,240,.3)');
+        ctx.fillStyle = '#c2cfff'; disc(x, y, 1);
+      }
     } else if (biome === 3) {
-      ctx.strokeStyle = '#87959b'; ctx.lineWidth = 2;
-      for (let y = 155; y < 305; y += 58) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y - 16); ctx.stroke(); }
-      ctx.fillStyle = '#d5c46e'; ctx.fillRect(((120 - scroll * .35) % 310 + 310) % 310 - 20, 125, 34, 18);
+      ctx.strokeStyle = tint('#87959b', .8); ctx.lineWidth = 2;
+      for (let y = 155; y < 305; y += 58) { ctx.beginPath(); ctx.moveTo(-8, y); ctx.lineTo(W + 8, y - 16); ctx.stroke(); }
+      const sign = wrap(120 - scroll * .35, W + 70) - 20;
+      ctx.fillStyle = '#d5c46e'; rounded(sign, 125, 34, 18, 3);
+      ctx.fillStyle = '#3a3320'; ctx.fillRect(sign + 5, 131, 24, 2); ctx.fillRect(sign + 5, 136, 15, 2);
     } else {
-      ctx.fillStyle = '#9d3c78';
-      for (let i = 0; i < 5; i++) { const x = ((i * 61 - scroll * .14) % 310 + 310) % 310 - 20; ctx.fillRect(x, 75, 22, 65); ctx.fillStyle = '#e1bb55'; ctx.fillRect(x + 4, 82, 14, 4); ctx.fillStyle = '#9d3c78'; }
-      ctx.globalAlpha = .12; ctx.fillStyle = '#fff4c7'; ctx.beginPath(); ctx.moveTo(110, 0); ctx.lineTo(55, GROUND); ctx.lineTo(165, GROUND); ctx.fill(); ctx.globalAlpha = 1;
+      const span = Math.ceil((W + 70) / 61) * 61;
+      for (let i = 0; i * 61 < span; i++) {
+        const x = wrap(i * 61 - scroll * .14, span) - 20;
+        ctx.fillStyle = vGradient(75, 140, [[0, '#b0468a'], [1, '#6e2a57']]); ctx.fillRect(x, 75, 22, 65);
+        ctx.fillStyle = '#e1bb55'; ctx.fillRect(x + 4, 82, 14, 4);
+      }
+      ctx.globalAlpha = .12; ctx.fillStyle = '#fff4c7';
+      ctx.beginPath(); ctx.moveTo(W * .46, top); ctx.lineTo(W * .46 - 55, GROUND); ctx.lineTo(W * .46 + 55, GROUND); ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+
+    const nearSpan = Math.ceil((W + 52) / 26) * 26;
+    for (let i = 0; i * 26 < nearSpan; i++) {
+      const x = wrap(i * 26 - scroll * .16, nearSpan) - 26;
+      ctx.fillStyle = floor.near; ctx.fillRect(x, 317, 5, 34);
+      ctx.fillRect(x - 5, 322, 15, 5);
+    }
+    ctx.fillStyle = vGradient(GROUND - 110, GROUND, [[0, tint(floor.trim, 0)], [1, tint(floor.trim, .2)]]);
+    rawFillRect(-8, GROUND - 110, W + 16, 110);
+
+    ctx.fillStyle = vGradient(GROUND, bottom, [[0, mix(floor.earth, floor.trim, .14)], [.25, floor.earth], [1, mix(floor.earth, '#000000', .6)]]);
+    rawFillRect(-8, GROUND, W + 16, bottom - GROUND);
+    ctx.fillStyle = floor.trim; ctx.fillRect(-8, GROUND, W + 16, 4);
+    ctx.fillStyle = mix(floor.trim, '#ffffff', .4); ctx.fillRect(-8, GROUND, W + 16, 1);
+    ctx.fillStyle = 'rgba(4,5,8,.55)';
+    for (let mark = Math.floor(scroll / 16) - 1; mark * 16 - scroll < W + 8; mark++) {
+      ctx.fillRect(mark * 16 - scroll, GROUND + 13 + wrap(mark, 3) * 8, 8, 3);
     }
   },
 
@@ -1736,15 +1930,20 @@ const Game = {
     if (!feature.on) return;
     if (feature.type === 'swingVine') {
       const sway = Math.sin(this.time * 3 + feature.sway) * 5;
-      ctx.strokeStyle = '#79a94d'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(feature.x, feature.y); ctx.quadraticCurveTo(feature.x + sway, feature.y + 95, feature.x + 7, feature.y + feature.h); ctx.stroke();
-      ctx.fillStyle = feature.used ? '#a9ce6b' : '#e5c858'; ctx.fillRect(feature.x + 2, feature.y + feature.h - 5, 11, 5);
+      const from = feature.y - View.top - 8;
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = '#4f7a35'; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(feature.x, from); ctx.lineTo(feature.x, feature.y); ctx.quadraticCurveTo(feature.x + sway, feature.y + 95, feature.x + 7, feature.y + feature.h); ctx.stroke();
+      ctx.strokeStyle = '#8fc45c'; ctx.lineWidth = 1.5; ctx.stroke();
+      if (!feature.used) glow(feature.x + 7, feature.y + feature.h - 3, 14, 'rgba(229,200,88,.45)');
+      ctx.fillStyle = feature.used ? '#a9ce6b' : '#e5c858'; rounded(feature.x + 1, feature.y + feature.h - 6, 13, 6, 2);
     } else if (feature.type === 'grindRail') {
-      ctx.fillStyle = '#c5b86e'; ctx.fillRect(feature.x, feature.y, feature.w, 4);
-      ctx.fillStyle = '#515b64'; for (let x = 8; x < feature.w; x += 24) ctx.fillRect(feature.x + x, feature.y + 4, 3, 18);
-      ctx.fillStyle = '#fff4a5'; for (let x = 4; x < feature.w; x += 18) ctx.fillRect(feature.x + x, feature.y + 1, 4, 1);
+      ctx.fillStyle = '#515b64'; for (let x = 8; x < feature.w; x += 24) ctx.fillRect(feature.x + x, feature.y + 4, 3, GROUND - feature.y - 4);
+      ctx.fillStyle = vGradient(feature.y, feature.y + 4, [[0, '#f2e6a0'], [1, '#a3944f']]); rounded(feature.x, feature.y, feature.w, 4, 2);
+      ctx.fillStyle = '#fffbd6'; for (let x = 4; x < feature.w - 4; x += 18) ctx.fillRect(feature.x + x, feature.y + 1, 4, 1);
     } else if (feature.type === 'bouncePad') {
+      if (!feature.used) glow(feature.x + feature.w / 2, feature.y - 4, 20, 'rgba(216,154,234,.4)');
       ctx.fillStyle = '#794d91'; ctx.fillRect(feature.x + 4, feature.y - 3, feature.w - 8, 9);
-      ctx.fillStyle = '#d89aea'; ctx.fillRect(feature.x, feature.y - 5, feature.w, 5);
+      ctx.fillStyle = '#d89aea'; rounded(feature.x, feature.y - 6, feature.w, 6, 3);
       ctx.fillStyle = '#eee8cb'; ctx.fillRect(feature.x + 5, feature.y - 4, 4, 2); ctx.fillRect(feature.x + 16, feature.y - 3, 3, 2);
     }
   },
@@ -1752,45 +1951,70 @@ const Game = {
   drawHazard(hazard) {
     if (!hazard.on) return;
     const outline = this.scoutTime > 0;
-    if (outline) { ctx.strokeStyle = '#fff174'; ctx.strokeRect(hazard.x - 1, hazard.y - 1, hazard.w + 2, hazard.h + 2); }
+    if (outline) {
+      ctx.strokeStyle = '#fff174'; ctx.lineWidth = 1; ctx.strokeRect(hazard.x - 1.5, hazard.y - 1.5, hazard.w + 3, hazard.h + 3);
+      glow(hazard.x + hazard.w / 2, hazard.y + hazard.h / 2, Math.max(hazard.w, hazard.h), 'rgba(255,241,116,.22)');
+    }
     if (hazard.type === 'pit') {
-      ctx.fillStyle = '#020205'; ctx.fillRect(hazard.x, GROUND - 2, hazard.w, 18);
+      ctx.fillStyle = vGradient(GROUND - 2, GROUND + 18, [[0, '#020205'], [1, '#150c12']]); ctx.fillRect(hazard.x, GROUND - 2, hazard.w, 18);
       ctx.fillStyle = '#e7dfce';
       for (let x = 2; x < hazard.w; x += 7) {
         ctx.beginPath(); ctx.moveTo(hazard.x + x, GROUND + 1); ctx.lineTo(hazard.x + x + 3, GROUND - 8); ctx.lineTo(hazard.x + x + 6, GROUND + 1); ctx.fill();
       }
       return;
     }
+    if (!['flame', 'crusher', 'hunterShot'].includes(hazard.type)) shadow(hazard.x, 0, hazard.w, GROUND - hazard.y - hazard.h);
     ctx.save();
-    if (hazard.friendly) { ctx.globalAlpha = .8; ctx.translate(0, Math.sin(hazard.age * 12) * 2); }
+    if (hazard.friendly) { ctx.globalAlpha = .8; ctx.translate(0, snap(Math.sin(hazard.age * 12) * 2)); }
     if (hazard.type === 'log') {
       ctx.translate(hazard.x + 12, hazard.y + 6); ctx.rotate(hazard.age * 7);
-      ctx.fillStyle = '#75401f'; ctx.fillRect(-12, -6, 24, 12); ctx.fillStyle = '#c17a3e'; ctx.fillRect(-9, -2, 18, 3);
+      ctx.fillStyle = '#75401f'; rounded(-12, -6, 24, 12, 3); ctx.fillStyle = '#c17a3e'; rawFillRect(-9, -2, 18, 3);
+      ctx.fillStyle = '#4f2a13'; rawFillRect(-12, 3, 24, 2);
     } else if (hazard.type === 'snake') {
+      ctx.lineCap = 'round';
       ctx.strokeStyle = '#d7cc58'; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(hazard.x, hazard.y + 6); ctx.quadraticCurveTo(hazard.x + 5, hazard.y - 2, hazard.x + 10, hazard.y + 5); ctx.quadraticCurveTo(hazard.x + 14, hazard.y + 10, hazard.x + 18, hazard.y + 2); ctx.stroke();
+      ctx.fillStyle = '#2a2410'; disc(hazard.x + 1, hazard.y + 5, .8);
     } else if (hazard.type === 'branch') {
-      ctx.fillStyle = '#60401e'; ctx.fillRect(hazard.x, hazard.y, hazard.w, 5); ctx.fillStyle = '#4f873f'; ctx.fillRect(hazard.x - 4, hazard.y + 5, hazard.w + 8, 12);
+      ctx.fillStyle = '#60401e'; ctx.fillRect(hazard.x, hazard.y, hazard.w, 5); ctx.fillStyle = '#4f873f'; rounded(hazard.x - 4, hazard.y + 5, hazard.w + 8, 12, 4);
+      ctx.fillStyle = '#6aa653'; ctx.fillRect(hazard.x, hazard.y + 7, hazard.w - 6, 2);
     } else if (hazard.type === 'flame') {
-      ctx.fillStyle = hazard.telegraph > 0 ? '#70433a' : '#f2793f'; ctx.fillRect(hazard.x, hazard.telegraph > 0 ? GROUND - 8 : hazard.y, hazard.w, hazard.telegraph > 0 ? 8 : hazard.h);
-      if (hazard.telegraph <= 0) { ctx.fillStyle = '#ffe267'; ctx.fillRect(hazard.x + 4, hazard.y + 8, 5, hazard.h - 10); }
+      if (hazard.telegraph > 0) {
+        glow(hazard.x + hazard.w / 2, GROUND - 4, 16, `rgba(255,120,60,${(.25 + .25 * Math.sin(hazard.age * 30)).toFixed(3)})`);
+        ctx.fillStyle = '#70433a'; ctx.fillRect(hazard.x, GROUND - 8, hazard.w, 8);
+      } else {
+        glow(hazard.x + hazard.w / 2, hazard.y + hazard.h / 2, 34, 'rgba(255,130,50,.4)');
+        ctx.fillStyle = vGradient(hazard.y, GROUND, [[0, '#ffb04a'], [1, '#e2552e']]); rounded(hazard.x, hazard.y, hazard.w, hazard.h, 4);
+        ctx.fillStyle = '#ffe267'; rounded(hazard.x + 4, hazard.y + 8 + Math.sin(hazard.age * 22) * 2, 5, hazard.h - 12, 2);
+      }
     } else if (hazard.type === 'crusher') {
-      ctx.fillStyle = '#85838e'; ctx.fillRect(hazard.x, hazard.y, hazard.w, hazard.h); ctx.fillStyle = '#c4b77d'; ctx.fillRect(hazard.x + 4, hazard.y + 5, hazard.w - 8, 4);
+      ctx.fillStyle = '#4c4b55'; ctx.fillRect(hazard.x + 9, -View.top - 8, 7, hazard.y + View.top + 8);
+      ctx.fillStyle = vGradient(hazard.y, hazard.y + hazard.h, [[0, '#a09eaa'], [1, '#6a6873']]); ctx.fillRect(hazard.x, hazard.y, hazard.w, hazard.h);
+      ctx.fillStyle = '#c4b77d'; ctx.fillRect(hazard.x + 4, hazard.y + 5, hazard.w - 8, 4);
+      ctx.fillStyle = '#3b3a44'; ctx.fillRect(hazard.x, hazard.y + hazard.h - 4, hazard.w, 4);
     } else if (hazard.type === 'bat') {
       ctx.fillStyle = '#8b70a2'; ctx.fillRect(hazard.x + 6, hazard.y + 4, 7, 7); const wing = Math.floor(hazard.age * 10) % 2; ctx.fillRect(hazard.x, hazard.y + wing * 4, 7, 4); ctx.fillRect(hazard.x + 12, hazard.y + wing * 4, 7, 4);
+      ctx.fillStyle = '#ffd9f5'; ctx.fillRect(hazard.x + 7, hazard.y + 6, 1, 1); ctx.fillRect(hazard.x + 10, hazard.y + 6, 1, 1);
     } else if (hazard.type === 'cart') {
-      ctx.fillStyle = '#58626a'; ctx.fillRect(hazard.x, hazard.y, hazard.w, 12); ctx.fillStyle = '#171a20'; ctx.fillRect(hazard.x + 4, hazard.y + 12, 7, 5); ctx.fillRect(hazard.x + 24, hazard.y + 12, 7, 5);
+      ctx.fillStyle = vGradient(hazard.y, hazard.y + 12, [[0, '#6f7b84'], [1, '#434c53']]); rounded(hazard.x, hazard.y, hazard.w, 12, 2);
+      ctx.fillStyle = '#9fb0b8'; ctx.fillRect(hazard.x + 3, hazard.y + 2, hazard.w - 6, 2);
+      ctx.fillStyle = '#171a20'; disc(hazard.x + 8, hazard.y + 14, 3.5); disc(hazard.x + 27, hazard.y + 14, 3.5);
     } else if (hazard.type === 'barrier') {
       ctx.fillStyle = '#b39a56'; ctx.fillRect(hazard.x + 4, hazard.y, 6, hazard.h); ctx.fillStyle = '#e5d07b'; ctx.fillRect(hazard.x, hazard.y + 5, hazard.w, 5);
+      ctx.fillStyle = '#c0453d'; ctx.fillRect(hazard.x + 2, hazard.y + 5, 3, 5); ctx.fillRect(hazard.x + 9, hazard.y + 5, 3, 5);
     } else if (hazard.type === 'hunter') {
       ctx.fillStyle = '#bc4e7c'; ctx.fillRect(hazard.x + 3, hazard.y, 9, 9); ctx.fillStyle = '#55314f'; ctx.fillRect(hazard.x, hazard.y + 9, 15, 18); ctx.fillStyle = '#fff'; ctx.fillRect(hazard.x + 9, hazard.y + 3, 2, 2);
+      ctx.fillStyle = '#22242c'; ctx.fillRect(hazard.x - 5, hazard.y + 13, 9, 3);
     } else if (hazard.type === 'vine') {
-      ctx.fillStyle = '#6d9d47'; ctx.fillRect(hazard.x + 5, hazard.y - 36, 3, 38); ctx.fillStyle = '#bc9a42'; ctx.fillRect(hazard.x, hazard.y, 13, 10);
+      ctx.fillStyle = '#6d9d47'; ctx.fillRect(hazard.x + 5, hazard.y - 36, 3, 38); ctx.fillStyle = '#bc9a42'; rounded(hazard.x, hazard.y, 13, 10, 2);
     } else if (hazard.type === 'goblin') {
       ctx.fillStyle = '#668f42'; ctx.fillRect(hazard.x + 3, hazard.y, 11, 9); ctx.fillRect(hazard.x + 1, hazard.y + 2, 3, 3); ctx.fillRect(hazard.x + 13, hazard.y + 2, 3, 3);
       ctx.fillStyle = '#493629'; ctx.fillRect(hazard.x + 1, hazard.y + 9, 15, 10);
-      ctx.fillStyle = '#ffe16e'; ctx.fillRect(hazard.x + 10, hazard.y + 3, 2, 2);
+      ctx.fillStyle = '#ffe16e'; ctx.fillRect(hazard.x + 10, hazard.y + 3, 2, 2); ctx.fillRect(hazard.x + 5, hazard.y + 3, 2, 2);
+      const step = Math.floor(hazard.age * 9) % 2;
+      ctx.fillStyle = '#2c2019'; ctx.fillRect(hazard.x + (step ? 2 : 4), hazard.y + 17, 4, 2); ctx.fillRect(hazard.x + (step ? 11 : 9), hazard.y + 17, 4, 2);
     } else if (hazard.type === 'hunterShot') {
-      ctx.fillStyle = '#ff5d9d'; ctx.fillRect(hazard.x, hazard.y, hazard.w, hazard.h);
+      glow(hazard.x + 6, hazard.y + 2, 16, 'rgba(255,93,157,.5)');
+      ctx.fillStyle = vGradient(hazard.y, hazard.y + hazard.h, [[0, '#ff9cc4'], [1, '#ff5d9d']]); rounded(hazard.x, hazard.y, hazard.w, hazard.h, 2);
       ctx.fillStyle = '#fff4ac'; ctx.fillRect(hazard.x, hazard.y + 1, 6, 2);
     }
     if (hazard.friendly) { ctx.fillStyle = '#9be56d'; ctx.fillRect(hazard.x + hazard.w / 2 - 1, hazard.y - 6, 3, 3); }
@@ -1800,41 +2024,54 @@ const Game = {
   drawPickup(pickup) {
     if (!pickup.on) return;
     if (pickup.type === 'coin') {
-      const width = 3 + Math.abs(Math.sin(pickup.spin)) * 3;
-      ctx.fillStyle = '#f4d35b'; ctx.fillRect(pickup.x + (6 - width) / 2, pickup.y, width, 8);
-      ctx.fillStyle = '#fff0a3'; ctx.fillRect(pickup.x + 2, pickup.y + 2, 2, 4);
+      const turn = Math.abs(Math.sin(pickup.spin));
+      glow(pickup.x + 3, pickup.y + 4, 9, 'rgba(244,211,91,.38)');
+      ctx.fillStyle = '#b8892b'; ctx.beginPath(); ctx.ellipse(pickup.x + 3, pickup.y + 4, 1.4 + turn * 2.6, 4.4, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#f7d75f'; ctx.beginPath(); ctx.ellipse(pickup.x + 3, pickup.y + 4, .9 + turn * 2.4, 3.7, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#fff6c2'; ctx.beginPath(); ctx.ellipse(pickup.x + 2.4, pickup.y + 3, .3 + turn * .8, 1.6, 0, 0, Math.PI * 2); ctx.fill();
     } else if (pickup.type === 'crawler') {
+      shadow(pickup.x, 0, pickup.w);
+      glow(pickup.x + 6, pickup.y - 5, 12, 'rgba(131,226,155,.45)');
       ctx.fillStyle = '#7fa5ad'; ctx.fillRect(pickup.x + 3, pickup.y, 7, 7);
       ctx.fillStyle = '#596b78'; ctx.fillRect(pickup.x, pickup.y + 7, 12, 11);
       ctx.fillStyle = '#fff'; ctx.fillRect(pickup.x + 8, pickup.y + 2, 2, 2);
-      ctx.fillStyle = '#83e29b'; ctx.fillRect(pickup.x + 3, pickup.y - 7, 6, 4);
+      ctx.fillStyle = '#83e29b'; ctx.fillRect(pickup.x + 3, pickup.y - 7 - Math.abs(Math.sin(pickup.spin * .6)) * 2, 6, 4);
     } else if (pickup.type === 'vehicle') {
-      ctx.fillStyle = '#697983'; ctx.fillRect(pickup.x, pickup.y + 3, 30, 12); ctx.fillStyle = '#b7c3c5'; ctx.fillRect(pickup.x + 3, pickup.y + 4, 23, 3);
-      ctx.fillStyle = '#11151a'; ctx.fillRect(pickup.x + 3, pickup.y + 14, 7, 5); ctx.fillRect(pickup.x + 21, pickup.y + 14, 7, 5);
+      shadow(pickup.x, 0, pickup.w);
+      glow(pickup.x + 15, pickup.y - 2, 16, 'rgba(240,212,95,.35)');
+      ctx.fillStyle = vGradient(pickup.y + 3, pickup.y + 15, [[0, '#7f909a'], [1, '#515e67']]); rounded(pickup.x, pickup.y + 3, 30, 12, 2);
+      ctx.fillStyle = '#b7c3c5'; ctx.fillRect(pickup.x + 3, pickup.y + 4, 23, 3);
+      ctx.fillStyle = '#11151a'; disc(pickup.x + 7, pickup.y + 16, 3.5); disc(pickup.x + 24, pickup.y + 16, 3.5);
       ctx.fillStyle = '#f0d45f'; ctx.fillRect(pickup.x + 12, pickup.y - 4, 7, 5);
     } else if (pickup.type === 'mote' || pickup.type === 'signal') {
-      const pulse = Math.floor(Math.sin(pickup.spin) * 2);
-      ctx.fillStyle = pickup.type === 'signal' ? '#f1a7ff' : '#8bdfff'; ctx.fillRect(pickup.x - 2 - pulse, pickup.y + 2, pickup.w + 4 + pulse * 2, 3);
-      ctx.fillStyle = '#fff6c5'; ctx.fillRect(pickup.x + 2, pickup.y, 3, pickup.h);
+      const pulse = Math.sin(pickup.spin) * 1.5;
+      const color = pickup.type === 'signal' ? '241,167,255' : '139,223,255';
+      const cx = pickup.x + pickup.w / 2, cy = pickup.y + pickup.h / 2;
+      glow(cx, cy, 13 + pulse, `rgba(${color},.5)`);
+      ctx.fillStyle = `rgb(${color})`; disc(cx, cy, 3.4 + pulse * .4);
+      ctx.fillStyle = '#fff6c5'; disc(cx, cy, 1.6);
     } else if (pickup.type === 'coolant') {
-      ctx.fillStyle = '#8fe7ff'; ctx.fillRect(pickup.x + 2, pickup.y, 5, 13); ctx.fillStyle = '#d8fbff'; ctx.fillRect(pickup.x, pickup.y + 2, 9, 3); ctx.fillRect(pickup.x, pickup.y + 9, 9, 3);
+      glow(pickup.x + 4, pickup.y + 6, 14, 'rgba(143,231,255,.45)');
+      ctx.fillStyle = '#8fe7ff'; rounded(pickup.x + 2, pickup.y, 5, 13, 2); ctx.fillStyle = '#d8fbff'; ctx.fillRect(pickup.x, pickup.y + 2, 9, 3); ctx.fillRect(pickup.x, pickup.y + 9, 9, 3);
     } else if (pickup.type === 'switch') {
-      ctx.fillStyle = '#d0b35e'; ctx.fillRect(pickup.x + 3, pickup.y, 3, 12); ctx.fillStyle = '#ff6c63'; ctx.fillRect(pickup.x, pickup.y, 9, 5);
+      glow(pickup.x + 4, pickup.y + 3, 12, 'rgba(255,108,99,.45)');
+      ctx.fillStyle = '#d0b35e'; ctx.fillRect(pickup.x + 3, pickup.y, 3, 12); ctx.fillStyle = '#ff6c63'; rounded(pickup.x, pickup.y, 9, 5, 2);
     }
   },
 
   drawBoss(boss, floor) {
     if (boss.defeated) return;
-    ctx.fillStyle = '#090b0f'; ctx.fillRect(52, 70, 136, 12);
-    ctx.fillStyle = boss.vulnerable > 0 ? '#ffe36d' : '#b94c4c'; ctx.fillRect(55, 73, 130 * Math.max(0, boss.hp / boss.maxHp), 6);
-    ctx.fillStyle = '#fff0a8'; ctx.font = 'bold 6px monospace'; ctx.textAlign = 'center'; ctx.fillText(boss.name, 120, 68); ctx.textAlign = 'left';
+    shadow(boss.x, 0, boss.w);
+    if (boss.vulnerable > 0) glow(boss.x + 20, boss.y + 20, 46, 'rgba(255,227,109,.3)');
     if (boss.kind === 0) {
       ctx.fillStyle = '#313840'; ctx.fillRect(boss.x, boss.y + 19, 39, 24);
       ctx.fillStyle = '#6e9848'; ctx.fillRect(boss.x + 8, boss.y + 4, 23, 18); ctx.fillRect(boss.x + 3, boss.y + 8, 7, 6); ctx.fillRect(boss.x + 29, boss.y + 8, 7, 6);
       ctx.fillStyle = '#e4d469'; ctx.fillRect(boss.x + 13, boss.y + 10, 4, 3); ctx.fillRect(boss.x + 24, boss.y + 10, 4, 3);
       ctx.fillStyle = '#171b20'; for (let x = 2; x < 37; x += 8) ctx.fillRect(boss.x + x, boss.y + 38, 6, 7);
+      if (boss.mode === 'telegraph') glow(boss.x - 3, boss.y + 30, 18, 'rgba(255,95,87,.6)');
       ctx.fillStyle = boss.mode === 'telegraph' ? '#ff5f57' : '#d6b44f'; ctx.fillRect(boss.x - 8, boss.y + 27, 10, 7);
     } else if (boss.kind === 1) {
+      glow(boss.x + 19, boss.y + 24, 44, 'rgba(255,150,70,.3)');
       ctx.fillStyle = '#552523'; ctx.fillRect(boss.x + 2, boss.y + 5, 35, 38);
       ctx.fillStyle = '#e16d3c'; ctx.fillRect(boss.x + 8, boss.y + 11, 23, 25);
       ctx.fillStyle = '#ffd35c'; ctx.fillRect(boss.x + 13, boss.y + 17, 13, 14);
@@ -1851,6 +2088,7 @@ const Game = {
       ctx.fillStyle = '#bba969'; ctx.fillRect(boss.x + 4, boss.y + 2, 31, 15);
       ctx.fillStyle = '#192025'; ctx.fillRect(boss.x + 9, boss.y + 7, 7, 5); ctx.fillRect(boss.x + 25, boss.y + 7, 7, 5);
       ctx.fillStyle = '#0c1013'; ctx.fillRect(boss.x, boss.y + 37, 12, 8); ctx.fillRect(boss.x + 28, boss.y + 37, 12, 8);
+      glow(boss.x - 5, boss.y + 24, 14, 'rgba(255,207,85,.5)');
       ctx.fillStyle = '#ffcf55'; ctx.fillRect(boss.x - 9, boss.y + 22, 9, 4);
     } else {
       ctx.fillStyle = '#4b2945'; ctx.fillRect(boss.x + 6, boss.y + 11, 27, 32);
@@ -1859,31 +2097,41 @@ const Game = {
       ctx.fillStyle = '#22242c'; ctx.fillRect(boss.x - 13, boss.y + 18, 23, 5); ctx.fillRect(boss.x - 15, boss.y + 16, 6, 9);
       ctx.fillStyle = '#ff5d9d'; ctx.fillRect(boss.x - 16, boss.y + 19, 3, 3);
     }
-    if (boss.vulnerable > 0) { ctx.fillStyle = '#ffe36d'; ctx.fillRect(boss.x + 17, boss.y - 6, 6, 4); }
+    // The health bar rides above the boss so it never collides with the HUD on any screen shape.
+    const barX = Math.max(4, Math.min(W - 58, boss.x - 8)), barY = boss.y - 17;
+    ctx.fillStyle = 'rgba(6,8,12,.8)'; rounded(barX, barY, 54, 7, 3.5);
+    ctx.fillStyle = boss.vulnerable > 0 ? '#ffe36d' : '#ff6b62'; rounded(barX + 1.5, barY + 1.5, 51 * Math.max(0, boss.hp / boss.maxHp), 4, 2);
+    this.label(boss.vulnerable > 0 ? 'HIT NOW!' : boss.name, barX + 27, barY - 3, boss.vulnerable > 0 ? '#ffe36d' : '#fff0a8', 6);
+  },
+
+  label(text, x, y, color, size = 7) {
+    ctx.font = `800 ${size}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.lineJoin = 'round'; ctx.lineWidth = 2.2; ctx.strokeStyle = 'rgba(5,6,10,.85)';
+    ctx.strokeText(text, x, y);
+    ctx.fillStyle = color; ctx.fillText(text, x, y);
+    ctx.textAlign = 'left';
   },
 
   drawParticles() {
-    ctx.font = 'bold 6px monospace';
     for (const particle of this.particles) {
       ctx.globalAlpha = Math.min(1, particle.life * 2);
-      if (particle.type === 'pixel') { ctx.fillStyle = particle.color; ctx.fillRect(particle.x, particle.y, 2, 2); }
-      else { ctx.fillStyle = '#fff0a8'; ctx.textAlign = 'center'; ctx.fillText(particle.text, particle.x, particle.y); }
-    }
-    ctx.textAlign = 'left'; ctx.globalAlpha = 1;
-  },
-
-  drawDarkness() {
-    const center = this.player.x + 10;
-    ctx.globalAlpha = .78;
-    ctx.fillStyle = '#030407';
-    ctx.fillRect(0, 0, Math.max(0, center - 58), H);
-    ctx.fillRect(center + 70, 0, W - center - 70, H);
-    for (let y = 0; y < H; y += 8) {
-      const spread = 55 + Math.floor((y % 24) / 8) * 5;
-      ctx.fillRect(center - spread, y, 4, 4);
-      ctx.fillRect(center + spread, y + 4, 4, 4);
+      if (particle.type === 'pixel') { ctx.fillStyle = particle.color; disc(particle.x, particle.y, .7 + Math.min(1, particle.life * 2) * 1.1); }
+      else this.label(particle.text, Math.max(34, Math.min(W - 34, particle.x)), particle.y, '#fff0a8');
     }
     ctx.globalAlpha = 1;
+  },
+
+  // Blackout Burrows shows only a band around Carl; its soft edges sit where the hard ones used to.
+  drawDarkness() {
+    const center = this.player.x + 10, top = -View.top - 8, tall = H + View.top + View.bottom + 16;
+    const from = center - 78, to = center + 90, span = to - from;
+    const dark = 'rgba(3,4,7,.8)', clear = 'rgba(3,4,7,0)';
+    ctx.fillStyle = dark;
+    rawFillRect(-8, top, Math.max(0, from + 8), tall);
+    rawFillRect(to, top, Math.max(0, W + 8 - to), tall);
+    ctx.fillStyle = gradient(() => ctx.createLinearGradient(from, 0, to, 0), [[0, dark], [40 / span, clear], [1 - 40 / span, clear], [1, dark]]);
+    rawFillRect(from, top, span, tall);
   },
 
   frame(timestamp) {
@@ -1894,6 +2142,7 @@ const Game = {
       this.update(1 / 60);
       this.accumulator -= 1 / 60;
     }
+    this.lead = ['RUNNING', 'BOSS'].includes(this.state) ? this.accumulator : 0;
     this.draw();
     requestAnimationFrame(time => this.frame(time));
   },
@@ -1901,34 +2150,65 @@ const Game = {
 
 Game.player = new Player(Game);
 
+// Finger travel, in CSS pixels, that turns a press into a swipe.
+const SWIPE = 22;
+// A swipe this soon after its own press takes the press's jump back, so swipes still slide and dash.
+const TAKE_BACK_MS = 220;
+
 const Input = {
-  x: 0, y: 0, at: 0,
+  touches: new Map(),
+  playing() { return ['RUNNING', 'BOSS'].includes(Game.state); },
+  // A jump asked for with none left is remembered briefly and spent on landing.
+  jump() {
+    const result = Game.player.jump();
+    if (!result) Game.player.jumpBuffer = .14;
+    return result;
+  },
+  // Carl jumps the instant the finger lands; waiting for it to lift cost a tenth of a second.
+  press(event) {
+    if (!this.playing()) return;
+    event.preventDefault();
+    Audio.init();
+    const player = Game.player;
+    const before = { y: player.y, vy: player.vy, airborne: player.airborne, jumps: player.jumps, slideTime: player.slideTime };
+    const result = this.jump();
+    this.touches.set(event.pointerId, { x: event.clientX, y: event.clientY, at: performance.now(), undo: result === 'plain' ? before : null, swiped: false });
+  },
+  // Swipes fire as soon as the finger has travelled far enough, not when it lifts.
+  move(event) {
+    const touch = this.touches.get(event.pointerId);
+    if (!touch || touch.swiped || !this.playing()) return;
+    const dx = event.clientX - touch.x, dy = event.clientY - touch.y;
+    if (Math.abs(dy) < SWIPE || Math.abs(dy) <= Math.abs(dx)) return;
+    touch.swiped = true;
+    const player = Game.player;
+    const fresh = touch.undo && performance.now() - touch.at < TAKE_BACK_MS;
+    if (dy < 0 && player.dashCooldown > 0) return;
+    if (fresh) Object.assign(player, touch.undo);
+    if (dy > 0) player.dive(); else player.dash();
+    buzz(8);
+  },
+  release(event) {
+    this.move(event);
+    this.touches.delete(event.pointerId);
+  },
   init() {
-    canvas.addEventListener('pointerdown', event => {
-      if (!['RUNNING', 'BOSS'].includes(Game.state)) return;
-      Audio.init();
-      this.x = event.clientX;
-      this.y = event.clientY;
-      this.at = performance.now();
-    });
-    canvas.addEventListener('pointerup', event => {
-      if (!['RUNNING', 'BOSS'].includes(Game.state)) return;
-      const dx = event.clientX - this.x;
-      const dy = event.clientY - this.y;
-      if (dy > 28 && Math.abs(dy) > Math.abs(dx)) Game.player.dive();
-      else if (dy < -28 && Math.abs(dy) > Math.abs(dx)) Game.player.dash();
-      else Game.player.jump();
-    });
+    canvas.addEventListener('pointerdown', event => this.press(event));
+    addEventListener('pointermove', event => this.move(event));
+    addEventListener('pointerup', event => this.release(event));
+    addEventListener('pointercancel', event => this.touches.delete(event.pointerId));
     addEventListener('keydown', event => {
-      const playing = ['RUNNING', 'BOSS'].includes(Game.state);
-      if (event.code === 'Space') { event.preventDefault(); if (playing) { Audio.init(); Game.player.jump(); } }
+      const playing = this.playing();
+      // A held key auto-repeats, which used to burn the air jump.
+      if (event.repeat) { if (['Space', 'ArrowDown', 'ArrowUp'].includes(event.code)) event.preventDefault(); return; }
+      if (event.code === 'Space') { event.preventDefault(); if (playing) { Audio.init(); this.jump(); } }
       if (event.code === 'ArrowDown') { event.preventDefault(); if (playing) Game.player.dive(); }
       if (event.code === 'ArrowUp') { event.preventDefault(); if (playing) Game.player.dash(); }
       if (event.code === 'ArrowLeft' && Game.state === 'CHOICE') Game.chooseDoor(0);
       if (event.code === 'ArrowRight' && Game.state === 'CHOICE') Game.chooseDoor(1);
       if (event.key.toLowerCase() === 'd') Game.useDonut();
       if (/^[1-3]$/.test(event.key)) Game.useItem(Number(event.key) - 1);
-      if (event.code === 'Escape') {
+      if (event.code === 'Escape' || event.key.toLowerCase() === 'p') {
         if (Game.state === 'PAUSED') Game.resume();
         else Game.pause();
       }
@@ -1937,13 +2217,35 @@ const Input = {
 };
 Input.init();
 
-let donutPressAt = 0;
-$('donutBtn').addEventListener('pointerdown', event => { event.stopPropagation(); donutPressAt = performance.now(); });
+// On-screen buttons act on touch-down, like the playfield.
+function onPress(id, action) {
+  $(id).addEventListener('pointerdown', event => {
+    event.preventDefault();
+    event.stopPropagation();
+    action(event);
+  });
+}
+onPress('slideBtn', () => { if (Input.playing()) { Audio.init(); Game.player.dive(); buzz(8); } });
+onPress('dashBtn', () => { if (Input.playing()) { Audio.init(); if (Game.player.dash()) buzz(8); } });
+onPress('itemRack', event => {
+  const button = event.target?.closest?.('[data-item]');
+  if (button) { Game.useItem(Number(button.dataset.item)); buzz(10); }
+});
+
+// Donut: a tap uses her trick; holding switches it while the finger is still down.
+const DonutHold = { timer: 0, held: false };
+onPress('donutBtn', () => {
+  DonutHold.held = false;
+  clearTimeout(DonutHold.timer);
+  DonutHold.timer = window.setTimeout(() => { DonutHold.held = true; Game.cycleDonut(); buzz([10, 30, 10]); }, 430);
+});
 $('donutBtn').addEventListener('pointerup', event => {
   event.stopPropagation();
-  if (performance.now() - donutPressAt > 430) Game.cycleDonut();
-  else Game.useDonut();
+  clearTimeout(DonutHold.timer);
+  if (!DonutHold.held) { Game.useDonut(); buzz(10); }
 });
+for (const type of ['pointercancel', 'pointerleave']) $('donutBtn').addEventListener(type, () => clearTimeout(DonutHold.timer));
+
 $('runBtn').onclick = () => Game.start(false);
 $('dailyBtn').onclick = () => Game.start(true);
 $('howBtn').onclick = () => Game.showOverlay('how');
@@ -1973,11 +2275,58 @@ document.querySelectorAll('[data-close]').forEach(button => {
     const id = button.dataset.close;
     $(id).classList.remove('shown');
     if (Game.state === 'TITLE') $('title').classList.add('shown');
+    if (Game.state === 'PAUSED') $('pause').classList.add('shown');
   };
 });
+for (const id of ['optionsBtn', 'pauseOptionsBtn']) $(id).onclick = () => Game.showOverlay('options');
+$('setSound').onclick = () => Game.toggleSetting('sound');
+$('setHaptics').onclick = () => Game.toggleSetting('haptics');
+$('setButtons').onclick = () => Game.toggleSetting('buttons');
+Game.applySettings();
+
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) Game.pause();
 });
+// Long-presses on the playfield must never open the browser's menu mid-run.
+document.addEventListener('contextmenu', event => event.preventDefault());
+
+// Refit when the window changes shape; a big change (folding, unfolding, rotating) pauses the run.
+let refitQueued = false;
+function refit() {
+  refitQueued = false;
+  const change = View.fit();
+  if (!change) return;
+  Game.player.x = View.playerX();
+  if (change >= 40) Game.pause();
+}
+function queueRefit() {
+  if (refitQueued) return;
+  refitQueued = true;
+  requestAnimationFrame(refit);
+}
+addEventListener('resize', queueRefit);
+addEventListener('orientationchange', queueRefit);
+View.fit();
+Game.player.x = View.playerX();
+
+// Installing: Chrome hands over a prompt we can show from our own button.
+let installPrompt = null;
+addEventListener('beforeinstallprompt', event => {
+  event.preventDefault();
+  installPrompt = event;
+  $('installBtn').classList.remove('hidden');
+});
+addEventListener('appinstalled', () => { installPrompt = null; $('installBtn').classList.add('hidden'); });
+$('installBtn').onclick = () => {
+  if (!installPrompt) return;
+  installPrompt.prompt();
+  installPrompt = null;
+  $('installBtn').classList.add('hidden');
+};
+// The service worker keeps the installed game playable offline; the page itself never needs it.
+if (globalThis.navigator?.serviceWorker && /^https?:$/.test(globalThis.location?.protocol || '')) {
+  navigator.serviceWorker.register('sw.js').catch(() => { /* offline install is optional */ });
+}
 
 Game.showTitle();
 requestAnimationFrame(timestamp => Game.frame(timestamp));

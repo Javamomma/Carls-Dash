@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.2.0
+
+- The playfield now fits the screen: wider view on wide screens, extra sky and floor on tall ones. Tuned for the Galaxy Z Fold8 cover and main screens; folding, unfolding or rotating mid-run pauses.
+- Rendering moved from a stretched 240×427 bitmap to the display's own resolution, with gradient skies, glows, shadows and 120 Hz-smooth scrolling.
+- New interface: readable type, rounded panels, a compact HUD and a redesigned title, door, loot and recap screens.
+- Touch: jump fires on touch-down, swipes fire mid-gesture, a tap just before landing is remembered, and SLIDE and DASH have on-screen buttons. Holding Donut's button switches her trick without lifting.
+- Fixed: item buttons often ignored taps (they were rebuilt every frame); holding Space burned the air jump; scenery lurched when the floor changed speed.
+- Options screen for sound, vibration and the on-screen buttons.
+- Installable: a web app manifest, icons and an offline service worker sit beside `index.html`, which still runs on its own.
+
 ## 2.1.0
 
 - Replaced random room waves with fifteen named, scripted traversal set-pieces.

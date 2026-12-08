@@ -1,10 +1,21 @@
 # Carl's Doorway Dash: Dungeon Run
 
-**Version 2.1 turns the original one-thumb runner into a compact pixel arcade roguelite with authored set-pieces.** Swing from vines, grind rails, bounce to high routes, hijack minecarts, clear visible room objectives, work with Donut, and fight your way down an increasingly unreasonable dungeon.
+**Version 2.2 is a compact one-thumb arcade roguelite with authored set-pieces, sharp full-screen rendering on any phone shape, and an installable offline app.** Swing from vines, grind rails, bounce to high routes, hijack minecarts, clear visible room objectives, work with Donut, and fight your way down an increasingly unreasonable dungeon.
 
 Play the published build at **https://javamomma.github.io/Carls-Dash/**.
 
 ![Version 2 title screen](docs/title-v2.png)
+
+## Install it on your phone
+
+Open the link above in Chrome (Android) or Safari (iPhone), then choose **Install app** / **Add to Home screen** from the browser menu, or tap **INSTALL APP** on the title screen when it appears. The game then opens full-screen from its own icon and works offline. Your best score stays on the device.
+
+## Version 2.2 highlights
+
+- **Fits the screen it is on** — the playfield widens on wide screens and adds sky and floor on tall ones instead of letterboxing. Tuned for the Galaxy Z Fold8: 10:16 cover screen, 4:3 main screen, portrait or landscape; folding or unfolding mid-run pauses the game.
+- **Sharp, smooth rendering** — drawn at the display's own resolution with lighting, glows and shadows, and scrolling that stays smooth at 120 Hz.
+- **Instant controls** — Carl jumps the moment you touch, swipes register mid-gesture, a tap just before landing still counts, and there are on-screen SLIDE and DASH buttons (switch them off in Options).
+- **Options** — sound, vibration and the on-screen buttons, saved with your scores.
 
 ## Version 2.1 highlights
 
@@ -26,9 +37,10 @@ Play the published build at **https://javamomma.github.io/Carls-Dash/**.
 
 | Input | Action |
 |---|---|
-| Tap / Space | Jump; tap again for an air jump |
-| Swipe down / Down Arrow | Slide on the ground or dive-stomp in the air |
-| Swipe up / Up Arrow | Clutch dash |
+| Tap / Space | Jump on touch-down; tap again for an air jump |
+| SLIDE button / Swipe down / Down Arrow | Slide on the ground or dive-stomp in the air |
+| DASH button / Swipe up / Up Arrow | Clutch dash |
+| Esc / P | Pause |
 | Donut button / D | Use Donut's ability; hold the button to switch ability |
 | Item buttons / 1–3 | Use an equipped item |
 | Door buttons / Left–Right Arrows | Choose the next room |
@@ -54,6 +66,9 @@ src/index.template.html  Page structure and UI
 src/styles.css           Pixel cabinet and responsive interface
 src/game.js              Data-driven game systems and rendering
 scripts/build.mjs        Single-file release builder
+scripts/icons.mjs        Draws the app icons in icons/
+manifest.webmanifest     Install details (name, icons, full-screen)
+sw.js                    Offline copy for the installed app
 test/                    Static and headless state-flow checks
 index.html               Generated GitHub Pages build
 ```
